@@ -1,4 +1,7 @@
 /build/
 /pkgbuild/pkg/
 /pkgbuild/src/
+/packaging/**/pkg/
+/packaging/**/src/
 *.pkg.tar.*
+*.tar.gz

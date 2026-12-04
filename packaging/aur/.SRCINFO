@@ -1,0 +1,26 @@
+pkgbase = klok
+	pkgdesc = Minimal responsive split-flap clock, timer, and alarm built with Qt Quick
+	pkgver = 0.2.0
+	pkgrel = 1
+	url = https://github.com/antrohub/klok
+	install = klok.install
+	arch = x86_64
+	arch = aarch64
+	license = MIT
+	makedepends = gcc
+	makedepends = make
+	makedepends = qt6-base
+	makedepends = qt6-declarative
+	makedepends = qt6-multimedia
+	depends = gsfonts
+	depends = hicolor-icon-theme
+	depends = qt6-base
+	depends = qt6-declarative
+	depends = qt6-multimedia
+	depends = qt6-wayland
+	optdepends = libnotify: desktop notifications for alarms and timers
+	options = !debug
+	source = klok-0.2.0.tar.gz::https://github.com/antrohub/klok/archive/refs/tags/v0.2.0.tar.gz
+	sha256sums = e40485cde4d4c6e89bbd26d2787201c6212384d4a7ef7f8a6a089cba51d2080c
+
+pkgname = klok

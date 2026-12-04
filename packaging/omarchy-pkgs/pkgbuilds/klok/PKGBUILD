@@ -1,0 +1,50 @@
+# Maintainer: Fernando de Oliveira <fernandodeoliveira.md@gmail.com>
+
+pkgname=klok
+pkgver=0.2.0
+pkgrel=1
+pkgdesc='Minimal responsive split-flap clock, timer, and alarm built with Qt Quick'
+arch=('x86_64' 'aarch64')
+url='https://github.com/antrohub/klok'
+license=('MIT')
+install='klok.install'
+options=('!debug')
+depends=(
+  'gsfonts'
+  'hicolor-icon-theme'
+  'qt6-base'
+  'qt6-declarative'
+  'qt6-multimedia'
+  'qt6-wayland'
+)
+optdepends=(
+  'libnotify: desktop notifications for alarms and timers'
+)
+makedepends=(
+  'gcc'
+  'make'
+  'qt6-base'
+  'qt6-declarative'
+  'qt6-multimedia'
+)
+source=("$pkgname-$pkgver.tar.gz::https://github.com/antrohub/klok/archive/refs/tags/v$pkgver.tar.gz")
+sha256sums=('e40485cde4d4c6e89bbd26d2787201c6212384d4a7ef7f8a6a089cba51d2080c')
+
+build() {
+  cd "$srcdir/$pkgname-$pkgver"
+  ./bin/build
+}
+
+check() {
+  cd "$srcdir/$pkgname-$pkgver"
+  ./bin/test
+}
+
+package() {
+  cd "$srcdir/$pkgname-$pkgver"
+
+  install -Dm755 build/klok "$pkgdir/usr/bin/klok"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 pkgbuild/klok.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/klok.svg"
+  install -Dm644 pkgbuild/klok.desktop "$pkgdir/usr/share/applications/klok.desktop"
+}
