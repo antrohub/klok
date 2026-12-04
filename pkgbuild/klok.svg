@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <defs>
+    <clipPath id="cardClip">
+      <rect x="10" y="10" width="44" height="44" rx="9"/>
+    </clipPath>
+  </defs>
+
+  <!-- Crisp white rounded app tile -->
+  <rect x="2" y="2" width="60" height="60" rx="14" fill="#FFFFFF" stroke="#E2E5EC" stroke-width="1"/>
+
+  <!-- Centered dark split-flap card -->
+  <g clip-path="url(#cardClip)">
+    <rect x="10" y="10" width="44" height="22" fill="#1D1D21"/>
+    <rect x="10" y="32" width="44" height="22" fill="#111114"/>
+
+    <!-- Pure vector condensed numerals "10" (optically balanced, no font dependency) -->
+    <path d="M17.4 24.4 L21.4 19.5 L25.2 19.5 L25.2 44.5 L20.8 44.5 L20.8 25.3 L17.4 28.0 Z" fill="#F4F4F5"/>
+    <rect x="30.6" y="21.6" width="13.4" height="20.8" rx="6.7" fill="none" stroke="#F4F4F5" stroke-width="4.4"/>
+
+    <!-- Horizontal split-flap hinge line -->
+    <rect x="10" y="31.0" width="44" height="2.0" fill="#000000"/>
+    <!-- Subtle side hinge pins -->
+    <rect x="11.4" y="29.0" width="2.0" height="6.0" rx="0.8" fill="#000000"/>
+    <rect x="50.6" y="29.0" width="2.0" height="6.0" rx="0.8" fill="#000000"/>
+  </g>
+
+  <!-- Subtle dark card rim -->
+  <rect x="10" y="10" width="44" height="44" rx="9" fill="none" stroke="#26262C" stroke-width="1"/>
+</svg>
