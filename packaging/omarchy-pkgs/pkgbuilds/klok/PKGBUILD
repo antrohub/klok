@@ -28,8 +28,7 @@ makedepends=(
   'qt6-multimedia'
 )
 source=("$pkgname-$pkgver.tar.gz::https://github.com/antrohub/klok/archive/refs/tags/v$pkgver.tar.gz")
-# Update with `updpkgsums` after publishing tag v0.2.1 on GitHub.
-sha256sums=('SKIP')
+sha256sums=('6b8c3584a2e870093d240c7ddde08e30b08091012ecbaf6d96537d799fb1de61')
 
 build() {
   cd "$srcdir/$pkgname-$pkgver"

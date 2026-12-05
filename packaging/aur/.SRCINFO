@@ -21,6 +21,6 @@ pkgbase = klok
 	optdepends = libnotify: desktop notifications for alarms and timers
 	options = !debug
 	source = klok-0.2.1.tar.gz::https://github.com/antrohub/klok/archive/refs/tags/v0.2.1.tar.gz
-	sha256sums = SKIP
+	sha256sums = 6b8c3584a2e870093d240c7ddde08e30b08091012ecbaf6d96537d799fb1de61
 
 pkgname = klok
