@@ -1,7 +1,7 @@
 QT += core gui qml quick quickcontrols2 multimedia network
 
 CONFIG += c++17 release
-DEFINES += KLOK_VERSION=\\\"0.2.0\\\"
+DEFINES += KLOK_VERSION=\\\"0.2.1\\\"
 TARGET = klok
 TEMPLATE = app
 

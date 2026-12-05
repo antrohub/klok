@@ -1,7 +1,7 @@
 # Maintainer: Fernando de Oliveira <fernandodeoliveira.md@gmail.com>
 
 pkgname=klok
-pkgver=0.2.0
+pkgver=0.2.1
 pkgrel=1
 pkgdesc='Minimal responsive split-flap clock, timer, and alarm built with Qt Quick'
 arch=('x86_64' 'aarch64')
@@ -28,7 +28,8 @@ makedepends=(
   'qt6-multimedia'
 )
 source=("$pkgname-$pkgver.tar.gz::https://github.com/antrohub/klok/archive/refs/tags/v$pkgver.tar.gz")
-sha256sums=('e40485cde4d4c6e89bbd26d2787201c6212384d4a7ef7f8a6a089cba51d2080c')
+# Update with `updpkgsums` after publishing tag v0.2.1 on GitHub.
+sha256sums=('SKIP')
 
 build() {
   cd "$srcdir/$pkgname-$pkgver"

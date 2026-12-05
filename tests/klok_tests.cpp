@@ -477,6 +477,12 @@ private slots:
             QVERIFY(t.hasOverride());
             QCOMPARE(t.translate("Main", "Clock"), QString("Relógio"));
             QCOMPARE(t.translate("Main", "Alarm"), QString("Alarme"));
+            const QString ptSysTip = t.translate("Main", "Language: %1 (system) — click to switch");
+            const QString ptOvrTip = t.translate("Main", "Language: %1 — click to switch, right-click for system");
+            QVERIFY(!ptSysTip.isEmpty() && ptSysTip.contains(QStringLiteral("%1")));
+            QVERIFY(!ptOvrTip.isEmpty() && ptOvrTip.contains(QStringLiteral("%1")));
+            QVERIFY(ptSysTip != QStringLiteral("Language: %1 (system) — click to switch"));
+            QVERIFY(ptOvrTip != QStringLiteral("Language: %1 — click to switch, right-click for system"));
         }
 
         // Reloading restores the saved PT-BR override; toggling back clears the override.
@@ -497,6 +503,12 @@ private slots:
         QVERIFY(!da.hasOverride());
         QCOMPARE(da.translate("Main", "Keyboard Shortcuts"), QString("Tastaturgenveje"));
         QCOMPARE(da.translate("Main", "Clock"), QString("Ur"));
+        const QString daSysTip = da.translate("Main", "Language: %1 (system) — click to switch");
+        const QString daOvrTip = da.translate("Main", "Language: %1 — click to switch, right-click for system");
+        QVERIFY(!daSysTip.isEmpty() && daSysTip.contains(QStringLiteral("%1")));
+        QVERIFY(!daOvrTip.isEmpty() && daOvrTip.contains(QStringLiteral("%1")));
+        QVERIFY(daSysTip != QStringLiteral("Language: %1 (system) — click to switch"));
+        QVERIFY(daOvrTip != QStringLiteral("Language: %1 — click to switch, right-click for system"));
 
         da.toggleLanguage();
         QCOMPARE(da.language(), QString("pt-BR"));

@@ -27,6 +27,8 @@
   "SECONDS": "SECONDES",
   "Switch to light theme": "Passer au thème clair",
   "Switch to dark theme": "Passer au thème sombre",
+  "Language: %1 (system) — click to switch": "Langue : %1 (système) — cliquer pour changer",
+  "Language: %1 — click to switch, right-click for system": "Langue : %1 — cliquer pour changer, clic droit pour le système",
   "Toggle fullscreen": "Basculer en plein écran",
   "Keyboard Shortcuts": "Raccourcis clavier",
   "Switch Clock, Timer, Alarm": "Basculer Horloge, Minuteur, Alarme",

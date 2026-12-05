@@ -351,7 +351,9 @@ ApplicationWindow {
                 iconName: "globe"
                 microTag: translator.shortCode
                 highlighted: translator.hasOverride
-                tip: translator.isPortuguese ? qsTr("Language: Português (BR) — switch to EN-US") : qsTr("Language: English (US) — switch to PT-BR")
+                tip: translator.hasOverride
+                    ? qsTr("Language: %1 — click to switch, right-click for system").arg(translator.shortCode)
+                    : qsTr("Language: %1 (system) — click to switch").arg(translator.shortCode)
                 onTriggered: translator.toggleLanguage()
                 onSecondaryTriggered: translator.resetLanguageOverride()
             }

@@ -1,6 +1,6 @@
 QT += core gui quick quickcontrols2 multimedia network testlib
 CONFIG += c++17 testcase
-DEFINES += KLOK_VERSION=\\\"0.2.0\\\"
+DEFINES += KLOK_VERSION=\\\"0.2.1\\\"
 TARGET = klok_tests
 TEMPLATE = app
 

@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:base-devel
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: pacman -Syu --noconfirm --needed qt6-base qt6-declarative qt6-multimedia qt6-wayland gsfonts
+
+      - name: Build
+        run: ./bin/build
+
+      - name: Run unit tests
+        run: ./bin/test
+
+      - name: Offscreen smoke test
+        run: |
+          stderr_file="$(mktemp)"
+          trap 'rm -f "$stderr_file"' EXIT
+
+          status=0
+          QT_QPA_PLATFORM=offscreen QT_QPA_PLATFORMTHEME= QT_FORCE_STDERR_LOGGING=1 timeout 2s ./build/klok 2>"$stderr_file" || status=$?
+
+          if [ "$status" -ne 124 ]; then
+            echo "Offscreen smoke test failed with exit code $status (expected 124)" >&2
+            if [ -s "$stderr_file" ]; then
+              cat "$stderr_file" >&2
+            fi
+            exit 1
+          fi
+
+          if [ -s "$stderr_file" ]; then
+            echo "Offscreen smoke test produced unexpected stderr output:" >&2
+            cat "$stderr_file" >&2
+            exit 1
+          fi

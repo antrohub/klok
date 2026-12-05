@@ -27,6 +27,8 @@
   "SECONDS": "秒",
   "Switch to light theme": "ライトテーマに切り替え",
   "Switch to dark theme": "ダークテーマに切り替え",
+  "Language: %1 (system) — click to switch": "言語: %1 (システム) — クリックで切り替え",
+  "Language: %1 — click to switch, right-click for system": "言語: %1 — クリックで切り替え、右クリックでシステムに戻す",
   "Toggle fullscreen": "全画面表示を切り替え",
   "Keyboard Shortcuts": "キーボードショートカット",
   "Switch Clock, Timer, Alarm": "時計・タイマー・アラームを切り替え",

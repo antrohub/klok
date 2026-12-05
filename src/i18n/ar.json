@@ -27,6 +27,8 @@
   "SECONDS": "ثوانٍ",
   "Switch to light theme": "التبديل إلى السمة الفاتحة",
   "Switch to dark theme": "التبديل إلى السمة الداكنة",
+  "Language: %1 (system) — click to switch": "اللغة: %1 (النظام) — انقر للتبديل",
+  "Language: %1 — click to switch, right-click for system": "اللغة: %1 — انقر للتبديل، وانقر بالزر الأيمن للنظام",
   "Toggle fullscreen": "تبديل ملء الشاشة",
   "Keyboard Shortcuts": "اختصارات لوحة المفاتيح",
   "Switch Clock, Timer, Alarm": "التبديل بين الساعة والمؤقت والمنبه",
