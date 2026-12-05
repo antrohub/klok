@@ -18,11 +18,12 @@ Item {
     property color textColor: "#f4f4f5"
 
     readonly property bool active: backend.timerRunning
+    readonly property bool setupVisible: !backend.timerRunning && !backend.timerPaused
     readonly property bool canReset: backend.timerRunning || backend.timerPaused || backend.timerRemainingSeconds === 0
     readonly property real padX: Math.max(16, width * 0.05)
     readonly property real topReserve: 54
-    readonly property real bottomReserve: active ? 88 : 92
-    readonly property real controlsReserve: active ? 76 : (width < 520 ? 210 : 178)
+    readonly property real bottomReserve: setupVisible ? 92 : 88
+    readonly property real controlsReserve: setupVisible ? (width < 520 ? 210 : 178) : 76
     readonly property real availW: Math.max(120, width - padX * 2)
     readonly property real availH: Math.max(96, height - topReserve - bottomReserve - controlsReserve)
 
@@ -61,6 +62,7 @@ Item {
                 width: timerView.cardW
                 height: timerView.cardH
                 text: backend.timerHours
+                animate: timerView.visible
                 fontFamily: backend.clockFontFamily
                 topColor: timerView.cardTop
                 bottomColor: timerView.cardBottom
@@ -97,6 +99,7 @@ Item {
                 width: timerView.cardW
                 height: timerView.cardH
                 text: backend.timerMinutes
+                animate: timerView.visible
                 fontFamily: backend.clockFontFamily
                 topColor: timerView.cardTop
                 bottomColor: timerView.cardBottom
@@ -133,6 +136,7 @@ Item {
                 width: timerView.cardW
                 height: timerView.cardH
                 text: backend.timerSeconds
+                animate: timerView.visible
                 fontFamily: backend.clockFontFamily
                 topColor: timerView.cardTop
                 bottomColor: timerView.cardBottom
@@ -247,10 +251,10 @@ Item {
             }
         }
 
-        // Quick presets + manual H:M:S steppers (collapsed while timer runs so
-        // the flip display expands cleanly).
+        // Quick presets + manual H:M:S steppers (collapsed while timer runs or
+        // is paused so the flip display expands and paused time is protected).
         Column {
-            visible: !timerView.active
+            visible: timerView.setupVisible
             anchors.horizontalCenter: parent.horizontalCenter
             spacing: 14
 

@@ -8,7 +8,6 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QRegularExpression>
-#include <QStandardPaths>
 #include <cmath>
 
 namespace {
@@ -26,86 +25,142 @@ QString readTomlColor(const QString &contents, const QString &key) {
     return match.hasMatch() ? match.captured(1) : QString();
 }
 
-QString readTomlString(const QString &contents, const QString &key) {
-    const QRegularExpression expression(
-        QStringLiteral(R"re(^\s*%1\s*=\s*["']([^"']+)["'])re").arg(QRegularExpression::escape(key)),
-        QRegularExpression::MultilineOption);
-    const auto match = expression.match(contents);
-    return match.hasMatch() ? match.captured(1).trimmed() : QString();
-}
-
-QColor blend(const QColor &a, const QColor &b, double t) {
-    return QColor::fromRgbF(
-        a.redF() * (1.0 - t) + b.redF() * t,
-        a.greenF() * (1.0 - t) + b.greenF() * t,
-        a.blueF() * (1.0 - t) + b.blueF() * t);
+QString defaultHyprSocketDir() {
+    const QString signature = qEnvironmentVariable("HYPRLAND_INSTANCE_SIGNATURE");
+    if (signature.isEmpty())
+        return {};
+    const QString xdgRuntime = qEnvironmentVariable("XDG_RUNTIME_DIR");
+    if (!xdgRuntime.isEmpty()) {
+        const QString xdgDir = xdgRuntime + QStringLiteral("/hypr/") + signature;
+        if (QFileInfo::exists(xdgDir))
+            return xdgDir;
+    }
+    const QString tmpDir = QStringLiteral("/tmp/hypr/") + signature;
+    if (QFileInfo::exists(tmpDir))
+        return tmpDir;
+    return {};
 }
 
 } // namespace
 
-Theme::Theme(const QString &directory, QObject *parent, const QString &hyprctl)
+Theme::Theme(const QString &directory, QObject *parent, const QString &hyprSocketDir)
     : QObject(parent),
-      m_directory(directory.isEmpty() ? QDir::homePath() + "/.local/state/omarchy/current" : directory) {
+      m_directory(directory.isEmpty() ? QDir::homePath() + QStringLiteral("/.local/state/omarchy/current") : directory) {
     m_debounce.setSingleShot(true);
     m_debounce.setInterval(80);
     connect(&m_watcher, &QFileSystemWatcher::directoryChanged, this, [this] { m_debounce.start(); });
     connect(&m_watcher, &QFileSystemWatcher::fileChanged, this, [this] { m_debounce.start(); });
     connect(&m_debounce, &QTimer::timeout, this, &Theme::reload);
 
-    // Corners follow Hyprland's effective rounding, which themes and personal
-    // overrides can both set, so ask hyprctl rather than reading its config.
+    // Query Hyprland's effective rounding directly over its IPC sockets
+    // (.socket.sock and .socket2.sock) instead of spawning hyprctl in a loop.
     // Without Hyprland the corners stay sharp, like Omarchy's default.
-    m_hyprctl = !hyprctl.isEmpty() ? hyprctl
-              : directory.isEmpty() && !qEnvironmentVariableIsEmpty("HYPRLAND_INSTANCE_SIGNATURE")
-                  ? QStandardPaths::findExecutable("hyprctl") : QString();
-    m_roundingTimeout.setSingleShot(true);
-    m_roundingTimeout.setInterval(500);
-    connect(&m_roundingTimeout, &QTimer::timeout, &m_roundingProcess, &QProcess::kill);
-    connect(&m_roundingProcess, &QProcess::errorOccurred, this, [this] { m_roundingTimeout.stop(); });
-    connect(&m_roundingProcess, &QProcess::finished, this, [this](int code, QProcess::ExitStatus status) {
-        m_roundingTimeout.stop();
-        const auto value = QJsonDocument::fromJson(m_roundingProcess.readAllStandardOutput()).object().value("int");
-        if (code != 0 || status != QProcess::NormalExit || !value.isDouble() || value.toInt(-1) < 0)
-            return;
-        if (value.toInt() != m_radius) {
-            m_radius = value.toInt();
-            emit changed();
-        }
+    m_hyprSocketDir = !hyprSocketDir.isEmpty() ? hyprSocketDir
+                    : directory.isEmpty() ? defaultHyprSocketDir() : QString();
+
+    m_queryTimeout.setSingleShot(true);
+    m_queryTimeout.setInterval(500);
+    connect(&m_queryTimeout, &QTimer::timeout, &m_querySocket, &QLocalSocket::abort);
+    connect(&m_querySocket, &QLocalSocket::connected, this, [this] {
+        m_queryBuffer.clear();
+        m_querySocket.write("j/getoption decoration:rounding");
+        m_querySocket.flush();
     });
-    m_roundingPoll.setInterval(1000);
-    connect(&m_roundingPoll, &QTimer::timeout, this, &Theme::refreshRounding);
-    if (!m_hyprctl.isEmpty())
-        m_roundingPoll.start();
+    connect(&m_querySocket, &QLocalSocket::readyRead, this, [this] {
+        m_queryBuffer.append(m_querySocket.readAll());
+    });
+    connect(&m_querySocket, &QLocalSocket::disconnected, this, &Theme::finishRoundingQuery);
+    connect(&m_querySocket, &QLocalSocket::errorOccurred, this, [this](QLocalSocket::LocalSocketError err) {
+        if (err == QLocalSocket::PeerClosedError)
+            return;
+        m_queryTimeout.stop();
+        m_queryBuffer.clear();
+    });
+
+    m_reconnectTimer.setSingleShot(true);
+    m_reconnectTimer.setInterval(5000);
+    connect(&m_reconnectTimer, &QTimer::timeout, this, &Theme::connectEventSocket);
+    connect(&m_eventSocket, &QLocalSocket::readyRead, this, &Theme::handleEventData);
+    connect(&m_eventSocket, &QLocalSocket::disconnected, this, [this] {
+        m_eventBuffer.clear();
+        if (!m_hyprSocketDir.isEmpty())
+            m_reconnectTimer.start();
+    });
+    connect(&m_eventSocket, &QLocalSocket::errorOccurred, this, [this](QLocalSocket::LocalSocketError) {
+        if (!m_hyprSocketDir.isEmpty() && m_eventSocket.state() == QLocalSocket::UnconnectedState)
+            m_reconnectTimer.start();
+    });
+
+    if (!m_hyprSocketDir.isEmpty())
+        connectEventSocket();
+
     reload();
 }
 
 Theme::~Theme() {
-    if (m_roundingProcess.state() != QProcess::NotRunning) {
-        m_roundingProcess.kill();
-        m_roundingProcess.waitForFinished(1000);
+    m_reconnectTimer.stop();
+    m_queryTimeout.stop();
+    m_eventSocket.disconnect(this);
+    m_querySocket.disconnect(this);
+    if (m_eventSocket.state() != QLocalSocket::UnconnectedState)
+        m_eventSocket.abort();
+    if (m_querySocket.state() != QLocalSocket::UnconnectedState)
+        m_querySocket.abort();
+}
+
+void Theme::connectEventSocket() {
+    if (m_hyprSocketDir.isEmpty() || m_eventSocket.state() != QLocalSocket::UnconnectedState)
+        return;
+    const QString eventPath = m_hyprSocketDir + QStringLiteral("/.socket2.sock");
+    if (!QFileInfo::exists(eventPath))
+        return;
+    m_eventBuffer.clear();
+    m_eventSocket.connectToServer(eventPath, QIODevice::ReadOnly);
+}
+
+void Theme::handleEventData() {
+    m_eventBuffer.append(m_eventSocket.readAll());
+    int newline = -1;
+    bool needsRefresh = false;
+    while ((newline = m_eventBuffer.indexOf('\n')) != -1) {
+        const QByteArray line = m_eventBuffer.left(newline);
+        m_eventBuffer.remove(0, newline + 1);
+        if (line.startsWith("configreloaded>>"))
+            needsRefresh = true;
     }
+    if (needsRefresh)
+        refreshRounding();
 }
 
 void Theme::refreshRounding() {
-    if (m_hyprctl.isEmpty() || m_roundingProcess.state() != QProcess::NotRunning)
+    if (m_hyprSocketDir.isEmpty() || m_querySocket.state() != QLocalSocket::UnconnectedState)
         return;
-    m_roundingProcess.start(m_hyprctl, {"-j", "getoption", "decoration:rounding"});
-    m_roundingTimeout.start();
+    const QString cmdPath = m_hyprSocketDir + QStringLiteral("/.socket.sock");
+    if (!QFileInfo::exists(cmdPath))
+        return;
+    m_queryBuffer.clear();
+    m_queryTimeout.start();
+    m_querySocket.connectToServer(cmdPath, QIODevice::ReadWrite);
 }
 
-QString Theme::readAccent(const QString &path) {
-    QFile file(path);
-    if (file.open(QIODevice::ReadOnly)) {
-        const auto accent = readTomlColor(QString::fromUtf8(file.readAll()), "accent");
-        if (!accent.isEmpty())
-            return accent;
+void Theme::finishRoundingQuery() {
+    m_queryTimeout.stop();
+    if (m_querySocket.isOpen() && m_querySocket.bytesAvailable() > 0)
+        m_queryBuffer.append(m_querySocket.readAll());
+    const auto value = QJsonDocument::fromJson(m_queryBuffer).object().value(QStringLiteral("int"));
+    m_queryBuffer.clear();
+    if (!value.isDouble() || value.toInt(-1) < 0)
+        return;
+    const int nextRadius = value.toInt();
+    if (nextRadius != m_radius) {
+        m_radius = nextRadius;
+        emit changed();
     }
-    return "#FFD60A";
 }
 
 // Black or white, whichever reads on the accent (WCAG relative luminance).
 QString Theme::accentForeground() const {
-    return relativeLuminance(QColor(m_accent)) > .179 ? "black" : "white";
+    return relativeLuminance(QColor(m_accent)) > .179 ? QStringLiteral("black") : QStringLiteral("white");
 }
 
 void Theme::reload() {
@@ -118,98 +173,26 @@ void Theme::reload() {
     // re-arm after every change. Watching the nearest existing ancestor means
     // installing Omarchy later works without restarting the app.
     QString ancestor = m_directory;
-    while (!QFileInfo::exists(ancestor) && ancestor != "/")
+    while (!QFileInfo::exists(ancestor) && ancestor != QLatin1String("/"))
         ancestor = QFileInfo(ancestor).absolutePath();
     QStringList candidates{ancestor, QFileInfo(ancestor).absolutePath(), m_directory,
-                           m_directory + "/theme", m_directory + "/theme/colors.toml"};
+                           m_directory + QStringLiteral("/theme"),
+                           m_directory + QStringLiteral("/theme/colors.toml")};
     candidates.removeDuplicates();
     for (const auto &path : candidates)
         if (QFileInfo::exists(path))
             m_watcher.addPath(path);
 
-    QString accent = "#FFD60A";
-    QString background = "#0e0e10";
-    QString cardTop = "#1b1b1f";
-    QString cardBottom = "#16161a";
-    QString cardCrease = "#09090b";
-    QString cardBorder = "#28282e";
-    QString foreground = "#e4e4e7";
-    QString muted = "#71717a";
-    bool isLight = false;
-
-    QFile file(m_directory + "/theme/colors.toml");
+    QString accent = QStringLiteral("#FFD60A");
+    QFile file(m_directory + QStringLiteral("/theme/colors.toml"));
     if (file.open(QIODevice::ReadOnly)) {
-        const QString contents = QString::fromUtf8(file.readAll());
-        const QString parsedAccent = readTomlColor(contents, "accent");
+        const QString parsedAccent = readTomlColor(QString::fromUtf8(file.readAll()), QStringLiteral("accent"));
         if (!parsedAccent.isEmpty())
             accent = parsedAccent;
-
-        const QString darkerBg = readTomlColor(contents, "darker_background");
-        const QString darkBg = readTomlColor(contents, "dark_background");
-        const QString baseBg = readTomlColor(contents, "background");
-        const QString lighterBg = readTomlColor(contents, "lighter_background");
-        const QString brightFg = readTomlColor(contents, "bright_foreground");
-        const QString baseFg = readTomlColor(contents, "foreground");
-        const QString parsedMuted = readTomlColor(contents, "dark_foreground");
-        const QString fallbackMuted = readTomlColor(contents, "muted");
-        const QString mode = readTomlString(contents, "mode");
-
-        const QString chosenBg = !darkerBg.isEmpty() ? darkerBg
-                               : !darkBg.isEmpty() ? darkBg
-                               : !baseBg.isEmpty() ? baseBg
-                               : background;
-        background = chosenBg;
-
-        isLight = (mode == "light") || (mode.isEmpty() && relativeLuminance(QColor(background)) > 0.45);
-
-        if (!brightFg.isEmpty())
-            foreground = brightFg;
-        else if (!baseFg.isEmpty())
-            foreground = baseFg;
-        else
-            foreground = isLight ? "#18181b" : "#e4e4e7";
-
-        if (!parsedMuted.isEmpty())
-            muted = parsedMuted;
-        else if (!fallbackMuted.isEmpty())
-            muted = fallbackMuted;
-        else
-            muted = blend(QColor(foreground), QColor(background), 0.45).name();
-
-        QColor topColor;
-        if (!lighterBg.isEmpty() && lighterBg.compare(background, Qt::CaseInsensitive) != 0) {
-            topColor = QColor(lighterBg);
-        } else if (!baseBg.isEmpty() && baseBg.compare(background, Qt::CaseInsensitive) != 0) {
-            topColor = QColor(baseBg);
-        } else {
-            topColor = blend(QColor(background), QColor(foreground), isLight ? 0.06 : 0.09);
-        }
-
-        // Split-flap cards read best when the lower half sits a touch darker
-        // than the upper half, mimicking overhead light across the hinge.
-        const QColor bottomColor = isLight ? topColor.darker(104) : topColor.darker(110);
-        const QColor creaseColor = isLight ? blend(topColor, QColor(foreground), 0.22)
-                                           : QColor(background).darker(135);
-        const QColor borderColor = blend(topColor, QColor(foreground), isLight ? 0.14 : 0.12);
-
-        cardTop = topColor.name();
-        cardBottom = bottomColor.name();
-        cardCrease = creaseColor.name();
-        cardBorder = borderColor.name();
     }
 
-    if (accent != m_accent || background != m_background || cardTop != m_cardTop ||
-        cardBottom != m_cardBottom || cardCrease != m_cardCrease || cardBorder != m_cardBorder ||
-        foreground != m_foreground || muted != m_muted || isLight != m_isLight) {
+    if (accent != m_accent) {
         m_accent = accent;
-        m_background = background;
-        m_cardTop = cardTop;
-        m_cardBottom = cardBottom;
-        m_cardCrease = cardCrease;
-        m_cardBorder = cardBorder;
-        m_foreground = foreground;
-        m_muted = muted;
-        m_isLight = isLight;
         emit changed();
     }
 }

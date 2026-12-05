@@ -16,6 +16,12 @@ Rectangle {
     Material.accent: theme.accent
     Material.roundedScale: theme.radius
 
+    // Absorb pointer events so clicks outside the alert card cannot reach the underlying page.
+    MouseArea {
+        anchors.fill: parent
+        hoverEnabled: true
+    }
+
     Rectangle {
         anchors.centerIn: parent
         width: Math.min(parent.width - 32, 380)

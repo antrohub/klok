@@ -178,7 +178,9 @@ ApplicationWindow {
                     width: clockPage.cardW
                     height: clockPage.cardH
                     text: backend.hours
+                    animate: clockPage.visible
                     topLeftText: {
+                        void backend.currentDate
                         void translator.language
                         return backend.formatShortDate(translator.language)
                     }
@@ -197,7 +199,9 @@ ApplicationWindow {
                     width: clockPage.cardW
                     height: clockPage.cardH
                     text: backend.minutes
+                    animate: clockPage.visible
                     topRightText: {
+                        void backend.currentDate
                         void translator.language
                         return backend.formatWeekday(translator.language)
                     }
@@ -283,6 +287,7 @@ ApplicationWindow {
                 property string microTag: ""
                 property bool highlighted: false
                 signal triggered()
+                signal secondaryTriggered()
 
                 width: microTag.length > 0 ? 46 : 34
                 height: 34
@@ -320,10 +325,14 @@ ApplicationWindow {
                 HoverHandler { id: uHover }
                 MouseArea {
                     anchors.fill: parent
+                    acceptedButtons: Qt.LeftButton | Qt.RightButton
                     cursorShape: Qt.PointingHandCursor
-                    onClicked: {
+                    onClicked: function(mouse) {
                         win.wakeHud()
-                        ubtn.triggered()
+                        if (mouse.button === Qt.RightButton)
+                            ubtn.secondaryTriggered()
+                        else
+                            ubtn.triggered()
                     }
                 }
 
@@ -340,9 +349,11 @@ ApplicationWindow {
 
             UtilityIconButton {
                 iconName: "globe"
-                microTag: translator.isPortuguese ? "PT" : "EN"
+                microTag: translator.shortCode
+                highlighted: translator.hasOverride
                 tip: translator.isPortuguese ? qsTr("Language: Português (BR) — switch to EN-US") : qsTr("Language: English (US) — switch to PT-BR")
                 onTriggered: translator.toggleLanguage()
+                onSecondaryTriggered: translator.resetLanguageOverride()
             }
 
             UtilityIconButton {

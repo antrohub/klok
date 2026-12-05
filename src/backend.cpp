@@ -1,18 +1,15 @@
 #include "backend.h"
+#include "translator.h"
 
 #include <QFontDatabase>
-#include <QJsonArray>
-#include <QJsonDocument>
-#include <QJsonObject>
 #include <QLocale>
 #include <QProcess>
-#include <QSettings>
 #include <QSoundEffect>
 #include <QStandardPaths>
 #include <QUrl>
-#include <QUuid>
 #include <algorithm>
 #include <cmath>
+#include <time.h>
 
 namespace {
 
@@ -20,6 +17,9 @@ constexpr double kMinScale = 0.60;
 constexpr double kMaxScale = 1.25;
 constexpr double kScaleStep = 0.05;
 constexpr int kMaxTimerSeconds = 99 * 3600 + 59 * 60 + 59;
+constexpr qint64 kMissedAlarmGraceSeconds = 60 * 60; // 60 minutes (covers short suspends and 1h DST jump)
+constexpr int kSettingsDebounceMs = 250;
+constexpr int kSoundAutoStopMs = 5 * 60 * 1000; // 5-minute safety cap for unattended alerts
 
 double clampScale(double value) {
     const double clamped = std::clamp(value, kMinScale, kMaxScale);
@@ -28,6 +28,20 @@ double clampScale(double value) {
 
 QString pad2(int value) {
     return QStringLiteral("%1").arg(value, 2, 10, QChar('0'));
+}
+
+QString formatDuration(int totalSeconds) {
+    return pad2(totalSeconds / 3600) + QLatin1Char(':') +
+           pad2((totalSeconds % 3600) / 60) + QLatin1Char(':') +
+           pad2(totalSeconds % 60);
+}
+
+int remainingSecondsFromMs(qint64 ms) {
+    return ms <= 0 ? 0 : static_cast<int>((ms + 999) / 1000);
+}
+
+int wrapModulo(int value, int delta, int modulus) {
+    return ((value + delta) % modulus + modulus) % modulus;
 }
 
 // Maps Qt's dayOfWeek (Mon=1..Sun=7) to our Sun=0..Sat=6 bitmask index.
@@ -41,20 +55,62 @@ QString capitalizeFirst(const QString &text) {
     return text.left(1).toUpper() + text.mid(1);
 }
 
+qint64 systemBootTimeMs() {
+#if defined(CLOCK_BOOTTIME)
+    struct timespec ts {};
+    if (clock_gettime(CLOCK_BOOTTIME, &ts) == 0)
+        return static_cast<qint64>(ts.tv_sec) * 1000 + ts.tv_nsec / 1000000;
+#endif
+    return QDateTime::currentMSecsSinceEpoch();
+}
+
 } // namespace
 
-Backend::Backend(const QString &settingsFile, QObject *parent)
+Clock Clock::system() {
+    return {
+        [] { return QDateTime::currentDateTime(); },
+        [] { return systemBootTimeMs(); },
+    };
+}
+
+Backend::Backend(const QString &settingsFile, QObject *parent, Clock clock, bool interactive)
     : QObject(parent),
       m_settingsFile(settingsFile),
+      m_clock(std::move(clock)),
+      m_interactive(interactive),
       m_clockFontFamily(resolveClockFont()) {
+    if (!m_clock.now)
+        m_clock.now = [] { return QDateTime::currentDateTime(); };
+    if (!m_clock.bootMs)
+        m_clock.bootMs = [] { return systemBootTimeMs(); };
+
+    connect(&m_alarmModel, &AlarmModel::activeCountChanged, this, &Backend::alarmsChanged);
+    connect(&m_alarmModel, &AlarmModel::alarmsMutated, this, &Backend::saveAlarms);
+
+    m_saveSettingsTimer.setSingleShot(true);
+    m_saveSettingsTimer.setInterval(kSettingsDebounceMs);
+    connect(&m_saveSettingsTimer, &QTimer::timeout, this, &Backend::saveSettingsNow);
+
+    m_soundAutoStopTimer.setSingleShot(true);
+    m_soundAutoStopTimer.setInterval(kSoundAutoStopMs);
+    connect(&m_soundAutoStopTimer, &QTimer::timeout, this, &Backend::stopAlertSound);
+
     loadSettings();
+
+    // Seed initial clock state without firing alarms synchronously before UI loads.
+    const QDateTime initialNow = m_clock.now();
+    applyTime(initialNow);
+    m_lastAlarmCheck = initialNow;
+    m_lastCheckedMinute = {initialNow.date(), initialNow.time().hour() * 60 + initialNow.time().minute()};
 
     m_timer.setSingleShot(true);
     connect(&m_timer, &QTimer::timeout, this, &Backend::tick);
-    tick();
+    scheduleNextTick(initialNow, m_clock.bootMs());
 }
 
 Backend::~Backend() {
+    if (m_settingsDirty)
+        saveSettingsNow();
     stopAlertSound();
 }
 
@@ -95,34 +151,14 @@ QString Backend::timerSeconds() const {
 double Backend::timerProgress() const {
     if (m_timerConfiguredSeconds <= 0)
         return 0.0;
-    const int elapsed = std::clamp(m_timerConfiguredSeconds - m_timerRemainingSeconds, 0, m_timerConfiguredSeconds);
-    return static_cast<double>(elapsed) / static_cast<double>(m_timerConfiguredSeconds);
+    const double totalMs = static_cast<double>(m_timerConfiguredSeconds) * 1000.0;
+    const double elapsedMs = std::clamp(totalMs - static_cast<double>(m_timerRemainingMs), 0.0, totalMs);
+    return elapsedMs / totalMs;
 }
 
-QVariantList Backend::alarms() const {
-    QVariantList list;
-    list.reserve(m_alarms.size());
-    for (const auto &a : m_alarms) {
-        QVariantMap map;
-        map.insert("id", a.id);
-        map.insert("hour", a.hour);
-        map.insert("minute", a.minute);
-        map.insert("timeText", pad2(a.hour) + ":" + pad2(a.minute));
-        map.insert("label", a.label);
-        map.insert("daysMask", a.daysMask);
-        map.insert("enabled", a.enabled);
-        list.append(map);
-    }
-    return list;
-}
-
-int Backend::activeAlarmCount() const {
-    int count = 0;
-    for (const auto &a : m_alarms) {
-        if (a.enabled)
-            ++count;
-    }
-    return count;
+bool Backend::timerPaused() const {
+    return !m_timerRunning && m_timerRemainingMs > 0 &&
+           m_timerRemainingMs < static_cast<qint64>(m_timerConfiguredSeconds) * 1000;
 }
 
 void Backend::setMode(int mode) {
@@ -135,7 +171,7 @@ void Backend::setMode(int mode) {
 
 void Backend::toggleDarkMode() {
     m_darkMode = !m_darkMode;
-    saveSettings();
+    saveSettingsNow();
     emit preferencesChanged();
 }
 
@@ -144,7 +180,7 @@ void Backend::zoomIn() {
     if (qFuzzyCompare(next, m_scaleFactor))
         return;
     m_scaleFactor = next;
-    saveSettings();
+    scheduleSaveSettings();
     emit preferencesChanged();
 }
 
@@ -153,7 +189,7 @@ void Backend::zoomOut() {
     if (qFuzzyCompare(next, m_scaleFactor))
         return;
     m_scaleFactor = next;
-    saveSettings();
+    scheduleSaveSettings();
     emit preferencesChanged();
 }
 
@@ -161,7 +197,7 @@ void Backend::resetZoom() {
     if (qFuzzyCompare(m_scaleFactor, 1.0))
         return;
     m_scaleFactor = 1.0;
-    saveSettings();
+    scheduleSaveSettings();
     emit preferencesChanged();
 }
 
@@ -169,24 +205,24 @@ QString Backend::formatShortDate(const QString &language) const {
     const QDate d = m_currentTime.date();
     if (!d.isValid())
         return {};
-    if (language.startsWith("pt")) {
-        const QLocale pt(QLocale::Portuguese, QLocale::Brazil);
-        QString month = pt.toString(d, "MMM");
-        month.remove('.');
-        return QStringLiteral("%1 %2").arg(d.day()).arg(month.toLower());
-    }
-    const QLocale en(QLocale::English, QLocale::UnitedStates);
-    return en.toString(d, "MMM d");
+    const QLocale locale = Translator::formatLocale(language);
+    if (language.startsWith(QLatin1String("en")))
+        return locale.toString(d, QStringLiteral("MMM d"));
+    if (language == QLatin1String("ja"))
+        return QStringLiteral("%1月%2日").arg(d.month()).arg(d.day());
+    QString month = locale.toString(d, QStringLiteral("MMM"));
+    month.remove(QLatin1Char('.'));
+    if (language.startsWith(QLatin1String("pt")))
+        month = month.toLower();
+    return QStringLiteral("%1 %2").arg(d.day()).arg(month);
 }
 
 QString Backend::formatWeekday(const QString &language) const {
     const QDate d = m_currentTime.date();
     if (!d.isValid())
         return {};
-    const QLocale locale = language.startsWith("pt")
-        ? QLocale(QLocale::Portuguese, QLocale::Brazil)
-        : QLocale(QLocale::English, QLocale::UnitedStates);
-    return capitalizeFirst(locale.toString(d, "dddd"));
+    const QLocale locale = Translator::formatLocale(language);
+    return capitalizeFirst(locale.toString(d, QStringLiteral("dddd")));
 }
 
 void Backend::setTimerPreset(int totalSeconds) {
@@ -194,90 +230,89 @@ void Backend::setTimerPreset(int totalSeconds) {
     m_timerRunning = false;
     m_timerConfiguredSeconds = clamped;
     m_timerRemainingSeconds = clamped;
-    saveSettings();
+    m_timerRemainingMs = static_cast<qint64>(clamped) * 1000;
+    saveSettingsNow();
     emit timerChanged();
+    scheduleNextTick(m_clock.now(), m_clock.bootMs());
 }
 
 void Backend::adjustTimerPart(int part, int delta) {
-    if (m_timerRunning)
+    if (m_timerRunning || timerPaused())
         return;
     int h = m_timerConfiguredSeconds / 3600;
     int m = (m_timerConfiguredSeconds % 3600) / 60;
     int s = m_timerConfiguredSeconds % 60;
 
     if (part == 0)
-        h = (h + delta + 100) % 100;
+        h = wrapModulo(h, delta, 100);
     else if (part == 1)
-        m = (m + delta + 60) % 60;
+        m = wrapModulo(m, delta, 60);
     else if (part == 2)
-        s = (s + delta + 60) % 60;
+        s = wrapModulo(s, delta, 60);
 
-    int next = h * 3600 + m * 60 + s;
-    if (next <= 0)
-        next = 1;
-    m_timerConfiguredSeconds = std::clamp(next, 1, kMaxTimerSeconds);
-    m_timerRemainingSeconds = m_timerConfiguredSeconds;
-    saveSettings();
+    // Skip 00:00:00 cleanly in the direction of the step without introducing a stray second.
+    if (h == 0 && m == 0 && s == 0) {
+        if (part == 0)
+            h = delta < 0 ? 99 : 1;
+        else if (part == 1)
+            m = delta < 0 ? 59 : 1;
+        else
+            s = delta < 0 ? 59 : 1;
+    }
+
+    const int next = std::clamp(h * 3600 + m * 60 + s, 1, kMaxTimerSeconds);
+    m_timerConfiguredSeconds = next;
+    m_timerRemainingSeconds = next;
+    m_timerRemainingMs = static_cast<qint64>(next) * 1000;
+    scheduleSaveSettings();
     emit timerChanged();
 }
 
 void Backend::startPauseTimer() {
+    const qint64 bootMs = m_clock.bootMs();
     if (m_timerRunning) {
+        m_timerRemainingMs = std::max<qint64>(0, m_timerDeadlineBootMs - bootMs);
+        m_timerRemainingSeconds = remainingSecondsFromMs(m_timerRemainingMs);
         m_timerRunning = false;
         emit timerChanged();
+        if (m_timerRemainingMs == 0)
+            enqueueAlert(QStringLiteral("timer"), tr("Timer finished"), formatDuration(m_timerConfiguredSeconds));
+        scheduleNextTick(m_clock.now(), bootMs);
         return;
     }
-    if (m_timerRemainingSeconds <= 0)
+
+    if (m_timerRemainingMs <= 0) {
         m_timerRemainingSeconds = m_timerConfiguredSeconds;
-    if (m_timerRemainingSeconds <= 0)
+        m_timerRemainingMs = static_cast<qint64>(m_timerConfiguredSeconds) * 1000;
+    }
+    if (m_timerRemainingMs <= 0)
         return;
+
+    m_timerDeadlineBootMs = bootMs + m_timerRemainingMs;
+    m_timerRemainingSeconds = remainingSecondsFromMs(m_timerRemainingMs);
     m_timerRunning = true;
     emit timerChanged();
+    scheduleNextTick(m_clock.now(), bootMs);
 }
 
 void Backend::resetTimer() {
     m_timerRunning = false;
     m_timerRemainingSeconds = m_timerConfiguredSeconds;
+    m_timerRemainingMs = static_cast<qint64>(m_timerConfiguredSeconds) * 1000;
     emit timerChanged();
+    scheduleNextTick(m_clock.now(), m_clock.bootMs());
 }
 
-void Backend::addAlarm(int hour, int minute, const QString &label, int daysMask) {
-    AlarmEntry entry;
-    entry.id = QUuid::createUuid().toString(QUuid::WithoutBraces);
-    entry.hour = std::clamp(hour, 0, 23);
-    entry.minute = std::clamp(minute, 0, 59);
-    entry.label = label.trimmed();
-    entry.daysMask = daysMask & 0x7F;
-    entry.enabled = true;
-
-    m_alarms.append(entry);
-    std::sort(m_alarms.begin(), m_alarms.end(), [](const AlarmEntry &a, const AlarmEntry &b) {
-        return a.hour != b.hour ? a.hour < b.hour : a.minute < b.minute;
-    });
-    saveAlarms();
-    emit alarmsChanged();
+QString Backend::addAlarm(int hour, int minute, const QString &label, int daysMask) {
+    return m_alarmModel.addAlarm(hour, minute, label, daysMask);
 }
 
 void Backend::toggleAlarm(const QString &id) {
-    for (auto &a : m_alarms) {
-        if (a.id == id) {
-            a.enabled = !a.enabled;
-            saveAlarms();
-            emit alarmsChanged();
-            return;
-        }
-    }
+    m_alarmModel.toggleAlarm(id);
 }
 
 void Backend::deleteAlarm(const QString &id) {
-    const auto before = m_alarms.size();
-    m_alarms.erase(std::remove_if(m_alarms.begin(), m_alarms.end(),
-                                  [&](const AlarmEntry &a) { return a.id == id; }),
-                   m_alarms.end());
-    if (m_alarms.size() != before) {
-        saveAlarms();
-        emit alarmsChanged();
-    }
+    m_alarmModel.deleteAlarm(id);
 }
 
 void Backend::cancelSnooze() {
@@ -285,13 +320,20 @@ void Backend::cancelSnooze() {
         return;
     m_snoozeTarget = {};
     m_snoozeLabel.clear();
+    saveSnooze();
     emit alertChanged();
 }
 
 void Backend::dismissAlert() {
-    stopAlertSound();
-    if (!m_alertActive)
+    if (!m_alertActive) {
+        stopAlertSound();
         return;
+    }
+    if (!m_alertQueue.isEmpty()) {
+        activateNextAlert();
+        return;
+    }
+    stopAlertSound();
     m_alertActive = false;
     m_alertKind.clear();
     m_alertLabel.clear();
@@ -300,10 +342,18 @@ void Backend::dismissAlert() {
 }
 
 void Backend::snoozeAlert(int minutes) {
+    if (!m_alertActive)
+        return;
     const int mins = std::clamp(minutes, 1, 60);
-    const QDateTime base = m_frozen ? m_currentTime : QDateTime::currentDateTime();
-    m_snoozeTarget = base.addSecs(mins * 60);
+    m_snoozeTarget = m_clock.now().addSecs(mins * 60);
     m_snoozeLabel = m_alertLabel;
+    saveSnooze();
+
+    if (!m_alertQueue.isEmpty()) {
+        activateNextAlert();
+        return;
+    }
+
     stopAlertSound();
     m_alertActive = false;
     m_alertKind.clear();
@@ -312,59 +362,34 @@ void Backend::snoozeAlert(int minutes) {
     emit alertChanged();
 }
 
-void Backend::setTimeForTesting(const QDateTime &dateTime) {
-    m_frozen = true;
-    m_timer.stop();
-    applyTime(dateTime);
-    checkAlarms(dateTime);
-}
-
-void Backend::advanceTimerSecondsForTesting(int seconds) {
-    if (!m_timerRunning || seconds <= 0)
-        return;
-    m_timerRemainingSeconds = std::max(0, m_timerRemainingSeconds - seconds);
-    if (m_timerRemainingSeconds == 0) {
-        m_timerRunning = false;
-        emit timerChanged();
-        fireAlert("timer", tr("Timer finished"), pad2(m_timerConfiguredSeconds / 3600) + ":" +
-                                                     pad2((m_timerConfiguredSeconds % 3600) / 60) + ":" +
-                                                     pad2(m_timerConfiguredSeconds % 60));
-        return;
-    }
-    emit timerChanged();
-}
-
-void Backend::triggerAlertForTesting(const QString &kind, const QString &label, const QString &timeText) {
-    fireAlert(kind, label, timeText);
-}
-
 void Backend::tick() {
-    if (m_frozen)
-        return;
-    const QDateTime now = QDateTime::currentDateTime();
-    applyTime(now);
+    const QDateTime now = m_clock.now();
+    const qint64 bootMs = m_clock.bootMs();
 
+    applyTime(now);
+    updateTimer(bootMs);
+    checkAlarms(now);
+    scheduleNextTick(now, bootMs);
+}
+
+void Backend::scheduleNextTick(const QDateTime &now, qint64 bootMs) {
+    if (!m_interactive)
+        return;
+
+    // Align wall-clock wakeups to the next whole second so flips land right on
+    // the mark without polling multiple times per second.
+    int delayMs = std::clamp(1000 - now.time().msec() + 12, 25, 1050);
+
+    // While a timer is running, also wake right after its own 1-second boundary
+    // so starting mid-second neither drops a second early nor delays expiry.
     if (m_timerRunning) {
-        if (m_timerRemainingSeconds > 0)
-            --m_timerRemainingSeconds;
-        if (m_timerRemainingSeconds == 0) {
-            m_timerRunning = false;
-            emit timerChanged();
-            fireAlert("timer", tr("Timer finished"),
-                      pad2(m_timerConfiguredSeconds / 3600) + ":" +
-                          pad2((m_timerConfiguredSeconds % 3600) / 60) + ":" +
-                          pad2(m_timerConfiguredSeconds % 60));
-        } else {
-            emit timerChanged();
-        }
+        const qint64 remMs = std::max<qint64>(0, m_timerDeadlineBootMs - bootMs);
+        const qint64 mod = remMs % 1000;
+        const int nextTimerStepMs = static_cast<int>((mod == 0 ? 1000 : mod) + 10);
+        delayMs = std::min(delayMs, std::clamp(nextTimerStepMs, 15, 1050));
     }
 
-    checkAlarms(now);
-
-    // Align each wake-up to the next whole second so flips happen right on the
-    // mark without polling multiple times per second.
-    const int remainingMs = 1000 - now.time().msec() + 12;
-    m_timer.start(std::clamp(remainingMs, 25, 1050));
+    m_timer.start(delayMs);
 }
 
 void Backend::applyTime(const QDateTime &dateTime) {
@@ -372,158 +397,247 @@ void Backend::applyTime(const QDateTime &dateTime) {
     const QString hours = pad2(t.hour());
     const QString minutes = pad2(t.minute());
     const QString seconds = pad2(t.second());
-    const bool dateChanged = m_currentTime.date() != dateTime.date();
+    const bool dayChanged = m_currentTime.date() != dateTime.date();
 
     m_currentTime = dateTime;
-    if (hours != m_hours || minutes != m_minutes || seconds != m_seconds || dateChanged) {
+    if (hours != m_hours || minutes != m_minutes || seconds != m_seconds || dayChanged) {
         m_hours = hours;
         m_minutes = minutes;
         m_seconds = seconds;
         emit timeChanged();
     }
+    if (dayChanged)
+        emit dateChanged();
+}
+
+void Backend::updateTimer(qint64 bootMs) {
+    if (!m_timerRunning)
+        return;
+
+    const qint64 remMs = m_timerDeadlineBootMs - bootMs;
+    if (remMs <= 0) {
+        m_timerRemainingMs = 0;
+        m_timerRemainingSeconds = 0;
+        m_timerRunning = false;
+        emit timerChanged();
+        enqueueAlert(QStringLiteral("timer"), tr("Timer finished"), formatDuration(m_timerConfiguredSeconds));
+        return;
+    }
+
+    m_timerRemainingMs = remMs;
+    const int nextSec = remainingSecondsFromMs(remMs);
+    if (nextSec != m_timerRemainingSeconds) {
+        m_timerRemainingSeconds = nextSec;
+        emit timerChanged();
+    }
 }
 
 void Backend::checkAlarms(const QDateTime &dateTime) {
-    // Check pending snooze first.
+    // Check pending snooze without early-returning so a regular alarm in the
+    // same minute is also evaluated and queued rather than clobbering snooze.
     if (m_snoozeTarget.isValid() && dateTime >= m_snoozeTarget) {
         const QString label = m_snoozeLabel;
-        const QString timeStr = m_snoozeTarget.toString("HH:mm");
+        const QString timeStr = m_snoozeTarget.toString(QStringLiteral("HH:mm"));
         m_snoozeTarget = {};
         m_snoozeLabel.clear();
-        fireAlert("alarm", label.isEmpty() ? tr("Alarm") : label, timeStr);
+        saveSnooze();
+        enqueueAlert(QStringLiteral("alarm"), label.isEmpty() ? tr("Alarm") : label, timeStr);
+    }
+
+    const WallMinute nowMin{dateTime.date(), dateTime.time().hour() * 60 + dateTime.time().minute()};
+    if (!m_lastAlarmCheck.isValid() || !m_lastCheckedMinute.isValid()) {
+        m_lastAlarmCheck = dateTime;
+        m_lastCheckedMinute = nowMin;
         return;
     }
 
-    const QString minuteKey = dateTime.toString("yyyy-MM-dd HH:mm");
-    if (minuteKey == m_lastAlarmMinuteKey)
+    // If the wall clock jumped backwards (NTP adjustment or DST fall-back),
+    // re-anchor without re-firing alarms that already passed.
+    if (dateTime < m_lastAlarmCheck) {
+        m_lastAlarmCheck = dateTime;
+        m_lastCheckedMinute = nowMin;
         return;
+    }
 
-    const int h = dateTime.time().hour();
-    const int m = dateTime.time().minute();
-    const int todayBit = 1 << weekdayBit(dateTime.date().dayOfWeek());
+    if (nowMin <= m_lastCheckedMinute) {
+        m_lastAlarmCheck = dateTime;
+        return;
+    }
 
-    bool changed = false;
-    QString firedLabel;
-    bool fired = false;
+    // Evaluate (windowStart, nowMin], capping lookback so a long sleep does
+    // not unleash hours-old alarms while still catching short suspends and 1h
+    // DST spring-forward transitions.
+    WallMinute windowStart = m_lastCheckedMinute;
+    if (m_lastAlarmCheck.secsTo(dateTime) > kMissedAlarmGraceSeconds) {
+        const QDateTime capped = dateTime.addSecs(-kMissedAlarmGraceSeconds);
+        const WallMinute cappedMin{capped.date(), capped.time().hour() * 60 + capped.time().minute()};
+        if (windowStart < cappedMin)
+            windowStart = cappedMin;
+    }
 
-    for (auto &a : m_alarms) {
-        if (!a.enabled || a.hour != h || a.minute != m)
-            continue;
-        if (a.daysMask != 0 && (a.daysMask & todayBit) == 0)
-            continue;
-        fired = true;
-        if (firedLabel.isEmpty())
-            firedLabel = a.label;
-        if (a.daysMask == 0) {
-            // One-time alarms switch themselves off once they have rung.
-            a.enabled = false;
-            changed = true;
+    QVector<QDate> dates{windowStart.date};
+    if (nowMin.date != windowStart.date)
+        dates.append(nowMin.date);
+
+    QVector<AlertItem> firedAlerts;
+    bool alarmsChangedFlag = false;
+
+    const auto &entries = m_alarmModel.entries();
+    for (const QDate &d : dates) {
+        const int dayBit = 1 << weekdayBit(d.dayOfWeek());
+        for (int row = 0; row < entries.size(); ++row) {
+            const AlarmEntry &a = entries.at(row);
+            if (!a.enabled)
+                continue;
+            if (a.daysMask != 0 && (a.daysMask & dayBit) == 0)
+                continue;
+
+            const WallMinute candidate{d, a.hour * 60 + a.minute};
+            if (windowStart < candidate && candidate <= nowMin) {
+                firedAlerts.append({
+                    QStringLiteral("alarm"),
+                    a.label.isEmpty() ? tr("Alarm") : a.label,
+                    pad2(a.hour) + QLatin1Char(':') + pad2(a.minute)
+                });
+                if (a.daysMask == 0) {
+                    if (m_alarmModel.disableAlarmAt(row))
+                        alarmsChangedFlag = true;
+                }
+            }
         }
     }
 
-    if (fired) {
-        m_lastAlarmMinuteKey = minuteKey;
-        if (changed) {
-            saveAlarms();
-            emit alarmsChanged();
-        }
-        fireAlert("alarm", firedLabel.isEmpty() ? tr("Alarm") : firedLabel, pad2(h) + ":" + pad2(m));
-    }
+    m_lastAlarmCheck = dateTime;
+    m_lastCheckedMinute = nowMin;
+
+    if (alarmsChangedFlag)
+        saveAlarms();
+
+    for (const auto &item : firedAlerts)
+        enqueueAlert(item.kind, item.label, item.timeText);
 }
 
-void Backend::fireAlert(const QString &kind, const QString &label, const QString &timeText) {
+void Backend::enqueueAlert(const QString &kind, const QString &label, const QString &timeText) {
+    const QString notifTitle = kind == QLatin1String("timer") ? tr("Timer finished") : tr("Alarm");
+    const QString notifBody = label.isEmpty() ? timeText : QStringLiteral("%1 — %2").arg(timeText, label);
+    sendDesktopNotification(notifTitle, notifBody);
+
+    if (m_alertActive) {
+        m_alertQueue.append({kind, label, timeText});
+        emit alertChanged();
+        return;
+    }
+
     m_alertActive = true;
     m_alertKind = kind;
     m_alertLabel = label;
     m_alertTimeText = timeText;
     emit alertChanged();
-
     startAlertSound();
-    const QString notifTitle = kind == "timer" ? tr("Timer finished") : tr("Alarm");
-    const QString notifBody = label.isEmpty() ? timeText : QStringLiteral("%1 — %2").arg(timeText, label);
-    sendDesktopNotification(notifTitle, notifBody);
+}
+
+void Backend::activateNextAlert() {
+    if (m_alertQueue.isEmpty())
+        return;
+    const AlertItem next = m_alertQueue.takeFirst();
+    m_alertActive = true;
+    m_alertKind = next.kind;
+    m_alertLabel = next.label;
+    m_alertTimeText = next.timeText;
+    emit alertChanged();
+    startAlertSound();
 }
 
 void Backend::startAlertSound() {
-    if (m_silentForTesting)
+    if (!m_interactive)
         return;
     if (!m_sound) {
         m_sound = std::make_unique<QSoundEffect>();
-        m_sound->setSource(QUrl("qrc:/sounds/chime.wav"));
+        m_sound->setSource(QUrl(QStringLiteral("qrc:/sounds/chime.wav")));
         m_sound->setLoopCount(QSoundEffect::Infinite);
         m_sound->setVolume(0.75);
     }
-    m_sound->play();
+    if (!m_sound->isPlaying())
+        m_sound->play();
+    m_soundAutoStopTimer.start();
 }
 
 void Backend::stopAlertSound() {
+    m_soundAutoStopTimer.stop();
     if (m_sound)
         m_sound->stop();
 }
 
 void Backend::sendDesktopNotification(const QString &title, const QString &body) const {
-    if (m_silentForTesting)
+    if (!m_interactive)
         return;
-    const QString notify = QStandardPaths::findExecutable("notify-send");
+    const QString notify = QStandardPaths::findExecutable(QStringLiteral("notify-send"));
     if (notify.isEmpty())
         return;
-    QProcess::startDetached(notify, {"-a", "Klok", "-i", "klok", "-u", "normal", title, body});
+    QProcess::startDetached(notify, {QStringLiteral("-a"), QStringLiteral("Klok"),
+                                     QStringLiteral("-i"), QStringLiteral("klok"),
+                                     QStringLiteral("-u"), QStringLiteral("normal"),
+                                     title, body});
+}
+
+QSettings Backend::makeSettings() const {
+    return m_settingsFile.isEmpty()
+        ? QSettings(QStringLiteral("omarchy"), QStringLiteral("klok"))
+        : QSettings(m_settingsFile, QSettings::IniFormat);
 }
 
 void Backend::loadSettings() {
-    QSettings settings = m_settingsFile.isEmpty()
-        ? QSettings("omarchy", "klok")
-        : QSettings(m_settingsFile, QSettings::IniFormat);
-    m_darkMode = settings.value("darkMode", true).toBool();
-    m_scaleFactor = clampScale(settings.value("scaleFactor", 1.0).toDouble());
-    m_timerConfiguredSeconds = std::clamp(settings.value("timerConfiguredSeconds", 300).toInt(), 1, kMaxTimerSeconds);
+    QSettings settings = makeSettings();
+    m_darkMode = settings.value(QStringLiteral("darkMode"), true).toBool();
+    m_scaleFactor = clampScale(settings.value(QStringLiteral("scaleFactor"), 1.0).toDouble());
+    m_timerConfiguredSeconds = std::clamp(settings.value(QStringLiteral("timerConfiguredSeconds"), 300).toInt(),
+                                          1, kMaxTimerSeconds);
     m_timerRemainingSeconds = m_timerConfiguredSeconds;
+    m_timerRemainingMs = static_cast<qint64>(m_timerConfiguredSeconds) * 1000;
 
-    m_alarms.clear();
-    const QByteArray raw = settings.value("alarmsJson").toByteArray();
-    if (!raw.isEmpty()) {
-        const QJsonArray arr = QJsonDocument::fromJson(raw).array();
-        for (const auto &v : arr) {
-            const QJsonObject obj = v.toObject();
-            AlarmEntry a;
-            a.id = obj.value("id").toString();
-            if (a.id.isEmpty())
-                a.id = QUuid::createUuid().toString(QUuid::WithoutBraces);
-            a.hour = std::clamp(obj.value("hour").toInt(7), 0, 23);
-            a.minute = std::clamp(obj.value("minute").toInt(0), 0, 59);
-            a.label = obj.value("label").toString();
-            a.daysMask = obj.value("daysMask").toInt(0) & 0x7F;
-            a.enabled = obj.value("enabled").toBool(true);
-            m_alarms.append(a);
-        }
+    m_alarmModel.loadFromJson(settings.value(QStringLiteral("alarmsJson")).toByteArray());
+
+    const QDateTime savedSnooze = QDateTime::fromString(
+        settings.value(QStringLiteral("snoozeTarget")).toString(), Qt::ISODate);
+    const QDateTime now = m_clock.now();
+    if (savedSnooze.isValid() && savedSnooze > now.addSecs(-kMissedAlarmGraceSeconds)) {
+        m_snoozeTarget = savedSnooze;
+        m_snoozeLabel = settings.value(QStringLiteral("snoozeLabel")).toString();
+    } else if (savedSnooze.isValid()) {
+        settings.remove(QStringLiteral("snoozeTarget"));
+        settings.remove(QStringLiteral("snoozeLabel"));
     }
 }
 
-void Backend::saveSettings() const {
-    QSettings settings = m_settingsFile.isEmpty()
-        ? QSettings("omarchy", "klok")
-        : QSettings(m_settingsFile, QSettings::IniFormat);
-    settings.setValue("darkMode", m_darkMode);
-    settings.setValue("scaleFactor", m_scaleFactor);
-    settings.setValue("timerConfiguredSeconds", m_timerConfiguredSeconds);
+void Backend::scheduleSaveSettings() {
+    m_settingsDirty = true;
+    m_saveSettingsTimer.start();
+}
+
+void Backend::saveSettingsNow() {
+    m_saveSettingsTimer.stop();
+    m_settingsDirty = false;
+    QSettings settings = makeSettings();
+    settings.setValue(QStringLiteral("darkMode"), m_darkMode);
+    settings.setValue(QStringLiteral("scaleFactor"), m_scaleFactor);
+    settings.setValue(QStringLiteral("timerConfiguredSeconds"), m_timerConfiguredSeconds);
     settings.sync();
 }
 
 void Backend::saveAlarms() const {
-    QJsonArray arr;
-    for (const auto &a : m_alarms) {
-        QJsonObject obj;
-        obj.insert("id", a.id);
-        obj.insert("hour", a.hour);
-        obj.insert("minute", a.minute);
-        obj.insert("label", a.label);
-        obj.insert("daysMask", a.daysMask);
-        obj.insert("enabled", a.enabled);
-        arr.append(obj);
+    QSettings settings = makeSettings();
+    settings.setValue(QStringLiteral("alarmsJson"), m_alarmModel.toJson());
+    settings.sync();
+}
+
+void Backend::saveSnooze() const {
+    QSettings settings = makeSettings();
+    if (m_snoozeTarget.isValid()) {
+        settings.setValue(QStringLiteral("snoozeTarget"), m_snoozeTarget.toString(Qt::ISODate));
+        settings.setValue(QStringLiteral("snoozeLabel"), m_snoozeLabel);
+    } else {
+        settings.remove(QStringLiteral("snoozeTarget"));
+        settings.remove(QStringLiteral("snoozeLabel"));
     }
-    QSettings settings = m_settingsFile.isEmpty()
-        ? QSettings("omarchy", "klok")
-        : QSettings(m_settingsFile, QSettings::IniFormat);
-    settings.setValue("alarmsJson", QJsonDocument(arr).toJson(QJsonDocument::Compact));
     settings.sync();
 }

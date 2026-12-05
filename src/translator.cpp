@@ -9,14 +9,14 @@
 #include <QJsonObject>
 #include <QLocale>
 #include <QRegularExpression>
-#include <QSettings>
 
 Translator::Translator(const QString &languageFile, const QString &catalogDirectory,
                        const QString &settingsFile, QObject *parent)
     : QTranslator(parent),
-      m_languageFile(languageFile.isEmpty() ? QDir::homePath() + "/.config/omarchy/language" : languageFile),
+      m_languageFile(languageFile.isEmpty() ? QDir::homePath() + QStringLiteral("/.config/omarchy/language") : languageFile),
       m_catalogDirectory(catalogDirectory),
-      m_settingsFile(settingsFile) {
+      m_settingsFile(settingsFile),
+      m_persistOverride(languageFile.isEmpty() || !settingsFile.isEmpty()) {
     loadOverride();
     m_debounce.setSingleShot(true);
     m_debounce.setInterval(80);
@@ -26,38 +26,69 @@ Translator::Translator(const QString &languageFile, const QString &catalogDirect
     reload();
 }
 
+QString Translator::shortCode() const {
+    const QString base = m_language.section(QLatin1Char('-'), 0, 0);
+    return base.isEmpty() ? QStringLiteral("EN") : base.toUpper();
+}
+
 void Translator::toggleLanguage() {
-    setLanguageOverride(isPortuguese() ? QStringLiteral("en") : QStringLiteral("pt-BR"));
+    const QString systemLang = readLanguage(m_languageFile);
+    const bool systemIsPt = systemLang.startsWith(QLatin1String("pt"));
+    const bool systemIsEn = systemLang == QLatin1String("en");
+
+    if (systemIsEn) {
+        setLanguageOverride(isPortuguese() ? QString() : QStringLiteral("pt-BR"));
+        return;
+    }
+    if (systemIsPt) {
+        setLanguageOverride(isPortuguese() ? QStringLiteral("en") : QString());
+        return;
+    }
+
+    // For non-PT/EN desktop languages (da, de, ja, ar, ...), cycle
+    // system -> pt-BR -> en -> system so the user can always return to Omarchy's language.
+    if (m_overrideLanguage.isEmpty())
+        setLanguageOverride(QStringLiteral("pt-BR"));
+    else if (m_overrideLanguage.startsWith(QLatin1String("pt")))
+        setLanguageOverride(QStringLiteral("en"));
+    else
+        resetLanguageOverride();
 }
 
 void Translator::setLanguageOverride(const QString &code) {
     const QString cleaned = code.trimmed();
-    if (cleaned == m_overrideLanguage && (!cleaned.isEmpty() && cleaned == m_language))
+    if (cleaned == m_overrideLanguage)
         return;
     m_overrideLanguage = cleaned;
     saveOverride();
     reload();
 }
 
-void Translator::loadOverride() {
-    // Only load persisted override when using the default app settings or an
-    // explicit test settings file; isolated tests that pass a custom language
-    // file without a settings file stay driven purely by that file.
-    if (m_settingsFile.isEmpty() && m_languageFile != QDir::homePath() + "/.config/omarchy/language")
-        return;
-    QSettings settings = m_settingsFile.isEmpty()
-        ? QSettings("omarchy", "klok")
+void Translator::resetLanguageOverride() {
+    setLanguageOverride(QString());
+}
+
+QSettings Translator::makeSettings() const {
+    return m_settingsFile.isEmpty()
+        ? QSettings(QStringLiteral("omarchy"), QStringLiteral("klok"))
         : QSettings(m_settingsFile, QSettings::IniFormat);
-    m_overrideLanguage = settings.value("languageOverride", QString()).toString().trimmed();
+}
+
+void Translator::loadOverride() {
+    if (!m_persistOverride)
+        return;
+    QSettings settings = makeSettings();
+    m_overrideLanguage = settings.value(QStringLiteral("languageOverride"), QString()).toString().trimmed();
 }
 
 void Translator::saveOverride() const {
-    if (m_settingsFile.isEmpty() && m_languageFile != QDir::homePath() + "/.config/omarchy/language")
+    if (!m_persistOverride)
         return;
-    QSettings settings = m_settingsFile.isEmpty()
-        ? QSettings("omarchy", "klok")
-        : QSettings(m_settingsFile, QSettings::IniFormat);
-    settings.setValue("languageOverride", m_overrideLanguage);
+    QSettings settings = makeSettings();
+    if (m_overrideLanguage.isEmpty())
+        settings.remove(QStringLiteral("languageOverride"));
+    else
+        settings.setValue(QStringLiteral("languageOverride"), m_overrideLanguage);
     settings.sync();
 }
 
@@ -65,10 +96,10 @@ void Translator::saveOverride() const {
 QString Translator::readLanguage(const QString &path) {
     QFile file(path);
     if (!file.open(QIODevice::ReadOnly))
-        return "en";
+        return QStringLiteral("en");
     const QString code = QString::fromUtf8(file.readLine()).trimmed();
-    static const QRegularExpression valid("^[a-z]{2,3}(-[A-Za-z]{2})?$");
-    return valid.match(code).hasMatch() ? code : "en";
+    static const QRegularExpression valid(QStringLiteral("^[a-z]{2,3}(-[A-Za-z]{2})?$"));
+    return valid.match(code).hasMatch() ? code : QStringLiteral("en");
 }
 
 // CLDR cardinal plural categories for whole counts, for Omarchy's languages
@@ -109,14 +140,14 @@ QString Translator::pluralCategory(const QString &language, long long count) {
 // app's numbers and dates match the desktop's (Arabic there uses Western
 // digits); without Omarchy, Qt's own locale for the code.
 QLocale Translator::formatLocale(const QString &language) {
-    QFile registry(qEnvironmentVariable("OMARCHY_PATH") + "/default/i18n/locales.json");
+    QFile registry(qEnvironmentVariable("OMARCHY_PATH") + QStringLiteral("/default/i18n/locales.json"));
     if (registry.open(QIODevice::ReadOnly)) {
         const QString name = QJsonDocument::fromJson(registry.readAll()).object()
-                                 .value(language).toObject().value("formatLocale").toString();
+                                 .value(language).toObject().value(QStringLiteral("formatLocale")).toString();
         if (!name.isEmpty())
             return QLocale(name);
     }
-    if (language == "en")
+    if (language == QLatin1String("en"))
         return QLocale(QLocale::English, QLocale::UnitedStates);
     return QLocale(language);
 }
@@ -128,8 +159,8 @@ QString Translator::translate(const char *, const char *sourceText, const char *
         return value.toString();
     if (value.isObject()) {
         const QJsonObject forms = value.toObject();
-        const QString form = forms.value(n < 0 ? "other" : pluralCategory(m_language, n)).toString();
-        return form.isEmpty() ? forms.value("other").toString() : form;
+        const QString form = forms.value(n < 0 ? QStringLiteral("other") : pluralCategory(m_language, n)).toString();
+        return form.isEmpty() ? forms.value(QStringLiteral("other")).toString() : form;
     }
     return {};
 }
@@ -153,14 +184,14 @@ void Translator::reload() {
     if (language == m_language)
         return;
 
-    // English first (it carries the plural forms of counted strings), then
-    // the base language and the regional file over it (pt, then pt-BR), so a
-    // missing string falls back toward English one step at a time.
+    // Layer optional en.json (when counted plural forms exist), then the base
+    // language and regional catalog (pt, then pt-BR) so missing keys fall back
+    // one step at a time toward the English source text.
     QHash<QString, QJsonValue> strings;
-    QStringList codes{"en", language.section('-', 0, 0), language};
+    QStringList codes{QStringLiteral("en"), language.section(QLatin1Char('-'), 0, 0), language};
     codes.removeDuplicates();
     for (const auto &code : codes) {
-        QFile catalog(m_catalogDirectory + "/" + code + ".json");
+        QFile catalog(m_catalogDirectory + QLatin1Char('/') + code + QStringLiteral(".json"));
         if (!catalog.open(QIODevice::ReadOnly))
             continue;
         const QJsonObject object = QJsonDocument::fromJson(catalog.readAll()).object();

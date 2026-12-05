@@ -78,7 +78,9 @@ Item {
                 width: alarmView.clockW
                 height: alarmView.clockH
                 text: backend.hours
+                animate: alarmView.visible
                 topLeftText: {
+                    void backend.currentDate
                     void translator.language
                     return backend.formatShortDate(translator.language)
                 }
@@ -97,7 +99,9 @@ Item {
                 width: alarmView.clockW
                 height: alarmView.clockH
                 text: backend.minutes
+                animate: alarmView.visible
                 topRightText: {
+                    void backend.currentDate
                     void translator.language
                     return backend.formatWeekday(translator.language)
                 }
@@ -211,7 +215,7 @@ Item {
             Layout.fillHeight: true
 
             Text {
-                visible: backend.alarms.length === 0
+                visible: alarmList.count === 0
                 anchors.centerIn: parent
                 text: qsTr("No alarms yet")
                 color: alarmView.metaColor
@@ -223,16 +227,23 @@ Item {
                 anchors.fill: parent
                 clip: true
                 spacing: 8
-                model: backend.alarms
+                model: backend.alarmModel
 
                 delegate: Rectangle {
+                    id: alarmRow
+                    required property string alarmId
+                    required property string timeText
+                    required property string label
+                    required property int daysMask
+                    required property bool alarmEnabled
+
                     width: alarmList.width
                     height: 62
                     radius: theme.radius
                     color: alarmView.surfaceColor
                     border.color: alarmView.surfaceBorder
                     border.width: 1
-                    opacity: modelData.enabled ? 1.0 : 0.58
+                    opacity: alarmRow.alarmEnabled ? 1.0 : 0.58
 
                     RowLayout {
                         anchors.fill: parent
@@ -247,7 +258,7 @@ Item {
                             Row {
                                 spacing: 10
                                 Text {
-                                    text: modelData.timeText
+                                    text: alarmRow.timeText
                                     color: alarmView.textColor
                                     font.family: backend.clockFontFamily
                                     font.pixelSize: 24
@@ -255,8 +266,8 @@ Item {
                                     anchors.verticalCenter: parent.verticalCenter
                                 }
                                 Text {
-                                    visible: modelData.label.length > 0
-                                    text: modelData.label
+                                    visible: alarmRow.label.length > 0
+                                    text: alarmRow.label
                                     color: alarmView.textColor
                                     font.pixelSize: 13
                                     font.weight: Font.Medium
@@ -268,7 +279,7 @@ Item {
                             Text {
                                 text: {
                                     void translator.language
-                                    return alarmView.formatDaysSummary(modelData.daysMask)
+                                    return alarmView.formatDaysSummary(alarmRow.daysMask)
                                 }
                                 color: alarmView.metaColor
                                 font.pixelSize: 11
@@ -280,7 +291,7 @@ Item {
                             width: 40
                             height: 22
                             radius: 11
-                            color: modelData.enabled
+                            color: alarmRow.alarmEnabled
                                 ? theme.accent
                                 : (alarmView.darkMode ? "#2c2c36" : "#d0d4de")
 
@@ -289,15 +300,15 @@ Item {
                                 height: 16
                                 radius: 8
                                 y: 3
-                                x: modelData.enabled ? 21 : 3
-                                color: modelData.enabled ? theme.accentForeground : "#ffffff"
+                                x: alarmRow.alarmEnabled ? 21 : 3
+                                color: alarmRow.alarmEnabled ? theme.accentForeground : "#ffffff"
                                 Behavior on x { NumberAnimation { duration: 140; easing.type: Easing.OutCubic } }
                             }
 
                             MouseArea {
                                 anchors.fill: parent
                                 cursorShape: Qt.PointingHandCursor
-                                onClicked: backend.toggleAlarm(modelData.id)
+                                onClicked: backend.toggleAlarm(alarmRow.alarmId)
                             }
                         }
 
@@ -319,7 +330,7 @@ Item {
                             MouseArea {
                                 anchors.fill: parent
                                 cursorShape: Qt.PointingHandCursor
-                                onClicked: backend.deleteAlarm(modelData.id)
+                                onClicked: backend.deleteAlarm(alarmRow.alarmId)
                             }
                         }
                     }
